@@ -1,0 +1,22 @@
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
+
+RUN apt-get update && apt-get install -y \
+    gcc \
+    librdkafka-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Contexte = racine du projet
+COPY dist/fraud_detection-0.1.0-py3-none-any.whl ./fraud_detection-0.1.0-py3-none-any.whl
+COPY Services/consumer/requirements.txt ./requirements.txt
+COPY Services/consumer/consumer.py ./consumer.py
+
+RUN pip install --no-cache-dir --timeout 300 -r requirements.txt
+RUN pip install --no-cache-dir --timeout 300 fraud_detection-0.1.0-py3-none-any.whl
+EXPOSE 7860
+
+CMD ["python", "-u", "consumer.py"]

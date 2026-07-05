@@ -1,0 +1,268 @@
+# ---------------------------------------------------------------------------
+# JefraudAI — stack locale de développement
+#
+# Services :
+#   - postgres    : base de données locale (remplace Neon en dev)
+#   - redpanda    : broker Kafka local (remplace Redpanda Cloud en dev)
+#   - mlflow      : serveur MLflow local
+#   - jupyter     : JupyterLab pour exécuter les notebooks
+#   - grafana     : dashboard de visualisation des résultats (port 3000)
+#   - producer    : producteur Kafka (transactions de paiement)
+#   - consumer    : consommateur Kafka + inférence ML
+#
+# Démarrage :
+#   docker compose up -d postgres redpanda mlflow jupyter grafana
+#   docker compose up producer consumer
+# ---------------------------------------------------------------------------
+x-common-env: &common-env
+   POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+
+
+networks:
+  jefraudai:
+    driver: bridge
+
+volumes:
+  postgres_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${PWD}/volumes/postgres_data
+  redpanda_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${PWD}/volumes/redpanda_data
+  mlflow_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${PWD}/volumes/mlflow_data
+  notebooks:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${PWD}/volumes/notebooks
+  grafana_pro:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${PWD}/volumes/grafana/provisioning
+  grafana_dash:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${PWD}/volumes/grafana/dashboards
+
+# ---------------------------------------------------------------------------
+# Services
+# ---------------------------------------------------------------------------
+
+services:
+
+  # ---------- PostgreSQL local (remplace Neon) ----------
+  postgresjefraudai:
+    image: postgres:16-alpine
+    container_name: jefraudai_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_PORT: ${POSTGRES_PORT:-5232}
+      POSTGRES_USER: ${POSTGRES_USER:-jefraudai}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-jefraudai_secret}
+      POSTGRES_DB: ${POSTGRES_DB:-fraud_db}
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - jefraudai
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-jefraudai}  -d ${POSTGRES_DB:-fraud_db} "]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  
+
+  # ---------- MLflow ----------
+  mlflow:
+    build:
+      context: ./Services/MLflow
+      dockerfile: Dockerfile
+    container_name: jefraudai_mlflow
+    restart: unless-stopped
+    ports:
+      - "5000:7860"
+    environment:
+      MLFLOW_POSTGRES_URI: postgresql://${POSTGRES_USER:-jefraudai}:${POSTGRES_PASSWORD:-jefraudai_secret}@postgresjefraudai:5432/${POSTGRES_DB:-fraud_db}
+    # Surcharge la commande du Dockerfile : stockage artefacts LOCAL (pas S3)
+    user: root
+    command:
+      - sh
+      - -c
+      - "mlflow server --host 0.0.0.0 --port 7860 --backend-store-uri $$MLFLOW_POSTGRES_URI --default-artifact-root /mlflow/artifacts --allowed-hosts '*' --cors-allowed-origins '*'"
+    volumes:
+      - mlflow_data:/mlflow/artifacts
+    depends_on:
+      postgresjefraudai:
+        condition: service_healthy
+    networks:
+      - jefraudai
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:7860/health')"]
+      interval: 20s
+      timeout: 10s
+      retries: 5
+      
+  # ---------- Redpanda (Kafka local) ----------
+  redpanda:
+    image: redpandadata/redpanda:latest
+    container_name: jefraudai_redpanda
+    restart: unless-stopped
+    command:
+      - redpanda start
+      - --overprovisioned
+      - --smp 1
+      - --memory 512M
+      - --reserve-memory 0M
+      - --node-id 0
+      - --check=false
+      - --kafka-addr PLAINTEXT://0.0.0.0:29092,OUTSIDE://0.0.0.0:9092
+      - --advertise-kafka-addr PLAINTEXT://redpanda:29092,OUTSIDE://localhost:9092
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+    volumes:
+      - redpanda_data:/var/lib/redpanda/data
+    networks:
+      - jefraudai
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster info --brokers localhost:9092 || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+
+  # Création du topic Kafka après démarrage de Redpanda
+  redpanda-init:
+    image: redpandadata/redpanda:latest
+    container_name: jefraudai_redpanda_init
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    entrypoint: >
+      sh -c "
+        rpk topic create real-time-payments --brokers redpanda:29092 --partitions 1 --replicas 1 || true
+      "
+    networks:
+      - jefraudai
+
+  # ---------- Producer ----------
+  producer:
+    build:
+      context: ./Services/Producer
+      dockerfile: Dockerfile.local
+    container_name: jefraudai_producer
+    restart: on-failure
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:29092
+      KAFKA_TOPIC: real-time-payments
+      API_URL: ${API_URL:-https://sdacelo-real-time-fraud-detection.hf.space/current-transactions}
+      POLL_INTERVAL_SECONDS: ${POLL_INTERVAL_SECONDS:-5}
+      KAFKA_PASSWORD: ${KAFKA_PASSWORD:-}
+    depends_on:
+      redpanda-init:
+        condition: service_completed_successfully
+      mlflow:
+        condition: service_healthy
+    networks:
+      - jefraudai
+
+  # ---------- Consumer ----------
+  consumer:
+    build:
+      context: .
+      dockerfile: Services/consumer/Dockerfile.local
+    container_name: jefraudai_consumer
+    restart: on-failure
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:29092
+      KAFKA_TOPIC_IN: real-time-payments
+      KAFKA_TOPIC_OUT: fraud-results
+      KAFKA_GROUP_ID: ${KAFKA_GROUP_ID:-fraud-consumer-group}
+      KAFKA_AUTO_OFFSET_RESET: ${KAFKA_AUTO_OFFSET_RESET:-latest}
+      KAFKA_PASSWORD: ${KAFKA_PASSWORD:-}
+      POSTGRES_URI: postgresql://${POSTGRES_USER:-jefraudai}:${POSTGRES_PASSWORD:-jefraudai_secret}@postgresjefraudai:${POSTGRES_PORT:-5432}/${POSTGRES_DB:-fraud_db}
+      MLFLOW_TRACKING_URI: http://mlflow:7860
+      MLFLOW_MODEL_NAME: ${MLFLOW_MODEL_NAME:-fraud_detection_model}
+      MLFLOW_PROD_ALIAS: ${MLFLOW_PROD_ALIAS:-prod}
+      MLFLOW_EXPERIMENT_NAME: ${MLFLOW_EXPERIMENT_NAME:-Fraud_Detection}
+      SMTP_USER: ${SMTP_USER:-}
+      ALERT_TO: ${ALERT_TO:-}
+    depends_on:
+      postgresjefraudai:
+        condition: service_healthy
+      mlflow:
+        condition: service_healthy
+      redpanda-init:
+        condition: service_completed_successfully
+    networks:
+      - jefraudai
+      
+  # ---------- Jupyter ----------
+  jupyter:
+    build:
+      context: .
+      dockerfile: Services/Jupyter/Dockerfile
+    container_name: jefraudai_jupyter
+    restart: unless-stopped
+    ports:
+      - "8888:8888"
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:7860
+      POSTGRES_URI: postgresql://${POSTGRES_USER:-jefraudai}:${POSTGRES_PASSWORD:-jefraudai_secret}@postgresjefraudai:${POSTGRES_PORT:-5432}/${POSTGRES_DB:-fraud_db}
+      PYTHONPATH: /app/src
+    volumes:
+      - notebooks:/app/notebooks
+      - ./src:/app/src
+      - ./data:/app/data
+    depends_on:
+      mlflow:
+        condition: service_healthy
+    networks:
+      - jefraudai
+   
+  # ---------- Grafana ----------
+  grafana:
+    image: grafana/grafana:latest
+    container_name: jefraudai_grafana
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_INSTALL_PLUGINS: ""
+      POSTGRES_USER: ${POSTGRES_USER:-jefraudai}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-jefraudai_secret}
+      POSTGRES_DB: ${POSTGRES_DB:-fraud_db}
+    volumes:
+      - grafana_pro:/etc/grafana/provisioning
+      - grafana_dash:/var/lib/grafana/dashboards
+    depends_on:
+      postgresjefraudai:
+        condition: service_healthy
+    networks:
+      - jefraudai
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5

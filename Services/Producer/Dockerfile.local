@@ -1,0 +1,28 @@
+FROM python:3.10-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
+
+WORKDIR /app
+
+# Dépendances système (Kafka client / SSL)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gcc \
+    librdkafka-dev \
+    build-essential \
+    libsasl2-dev \
+    libsasl2-modules \
+    openssl \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Dépendances Python
+COPY requirements.txt .
+RUN pip install --no-cache-dir --timeout 300 -r requirements.txt
+
+# Code source
+COPY . .
+
+EXPOSE 7860
+
+CMD ["python", "-u", "producer.py"]
